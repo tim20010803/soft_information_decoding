@@ -1,0 +1,58 @@
+import numpy as np
+from softinfo import Readout, postselect
+
+path = "qpu_soft_qec/data/readout_calibration.npz"
+rng = np.random.default_rng(2026)
+
+with np.load(path) as data:
+    first0 = data["first0"]
+    second0 = data["second0"]
+    first1 = data["first1"]
+    second1 = data["second1"]
+    physical_qubits = data["physical_qubits"].astype(int)
+
+for j, physical_q in enumerate(physical_qubits):
+    # 每顆實體 qubit 單獨 post-select
+    iq0, iq1 = postselect(
+        first0[:, j], second0[:, j],
+        first1[:, j], second1[:, j],
+    )
+
+    # 固定亂數種子做 80/20 train/test 切分
+    order0 = rng.permutation(len(iq0))
+    order1 = rng.permutation(len(iq1))
+    cut0 = int(0.8 * len(iq0))
+    cut1 = int(0.8 * len(iq1))
+
+    train0, test0 = iq0[order0[:cut0]], iq0[order0[cut0:]]
+    train1, test1 = iq1[order1[:cut1]], iq1[order1[cut1:]]
+
+    model = Readout(train0, train1)
+
+    z0, p0 = model(test0)
+    z1, p1 = model(test1)
+
+    accuracy = np.mean(np.r_[z0 == 0, z1 == 1])
+    p_correct = np.mean(np.r_[p0[z0 == 0], p1[z1 == 1]])
+    wrong_p = np.r_[p0[z0 == 1], p1[z1 == 0]]
+    p_wrong = wrong_p.mean() if len(wrong_p) else float("nan")
+
+    print(
+        f"Q{physical_q}: held-out accuracy={accuracy:.3%}, "
+        f"mean p_s(correct)={p_correct:.3f}, "
+        f"mean p_s(wrong)={p_wrong:.3f}"
+    )
+
+# 在原本每顆 qubit 的 train/test loop 中，
+# 算出 z0、p0、z1、p1 後加上：
+
+wrong0 = z0 != 0
+wrong1 = z1 != 1
+wrong_p = np.concatenate([p0[wrong0], p1[wrong1]])
+
+print(
+    f"Q{physical_q}: "
+    f"errors |0>={wrong0.sum()}/{len(z0)}, "
+    f"errors |1>={wrong1.sum()}/{len(z1)}, "
+    f"wrong p_s={wrong_p}"
+)

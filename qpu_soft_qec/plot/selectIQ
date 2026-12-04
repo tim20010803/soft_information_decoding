@@ -1,0 +1,139 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from softinfo import postselect
+
+path = "qpu_soft_qec/data/readout_calibration.npz"
+
+with np.load(path) as data:
+    first0 = data["first0"]
+    second0 = data["second0"]
+    first1 = data["first1"]
+    second1 = data["second1"]
+    physical_qubits = data["physical_qubits"].astype(int)
+
+print("Shapes:", first0.shape, second0.shape, first1.shape, second1.shape)
+
+# 每顆 qubit 分開 post-select；不要把不同 qubit 的 IQ 混在一起。
+selected = {}
+
+for j, physical_q in enumerate(physical_qubits):
+    iq0, iq1 = postselect(
+        first0[:, j],
+        second0[:, j],
+        first1[:, j],
+        second1[:, j],
+    )
+    selected[physical_q] = (iq0, iq1)
+
+    print(
+        f"Q{physical_q}: "
+        f"|0> kept {len(iq0)}/{len(first0)}, "
+        f"|1> kept {len(iq1)}/{len(first1)}"
+    )
+physical_q = int(physical_qubits[0])
+j = 0
+iq0_selected, iq1_selected = selected[physical_q]
+
+fig, axs = plt.subplots(
+    1, 2, figsize=(10, 5), sharex=True, sharey=True
+)
+
+# 用原始校準點計算共同的正方形座標範圍
+all_i = np.concatenate([first0[:, j].real, first1[:, j].real])
+all_q = np.concatenate([first0[:, j].imag, first1[:, j].imag])
+
+i_center = (all_i.min() + all_i.max()) / 2
+q_center = (all_q.min() + all_q.max()) / 2
+half_range = max(
+    (all_i.max() - all_i.min()) / 2,
+    (all_q.max() - all_q.min()) / 2,
+) * 1.05
+
+limits_i = (i_center - half_range, i_center + half_range)
+limits_q = (q_center - half_range, q_center + half_range)
+
+# 左圖：未篩選的第一次量測
+axs[0].scatter(
+    first0[:, j].real, first0[:, j].imag,
+    s=8, alpha=0.5, label="prepared |0>",
+)
+axs[0].scatter(
+    first1[:, j].real, first1[:, j].imag,
+    s=8, alpha=0.5, label="prepared |1>",
+)
+axs[0].set_title(f"Q{physical_q}: raw calibration")
+
+# 右圖：post-selection 後的第一次量測
+axs[1].scatter(
+    iq0_selected.real, iq0_selected.imag,
+    s=8, alpha=0.5, label="prepared |0>",
+)
+axs[1].scatter(
+    iq1_selected.real, iq1_selected.imag,
+    s=8, alpha=0.5, label="prepared |1>",
+)
+axs[1].set_title(f"Q{physical_q}: post-selected")
+
+for ax in axs:
+    ax.set_xlim(limits_i)
+    ax.set_ylim(limits_q)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("I")
+    ax.set_ylabel("Q")
+    ax.grid(alpha=0.3)
+    ax.legend()
+
+plt.tight_layout()
+plt.show()
+
+import numpy as np
+
+from qpu_soft_qec.analysis.readout_models import (
+    fit_readout_model,
+    _log_loss_for_labeled_iq,
+)
+from qpu_soft_qec.config import (
+    KDE_BANDWIDTH_CANDIDATES,
+    KDE_CV_FOLDS,
+    KDE_FIXED_BANDWIDTH,
+)
+
+physical_q = 117
+iq0, iq1 = selected[physical_q]
+
+rng = np.random.default_rng(2026)
+order0 = rng.permutation(len(iq0))
+order1 = rng.permutation(len(iq1))
+
+cut0 = int(0.8 * len(iq0))
+cut1 = int(0.8 * len(iq1))
+
+train0, test0 = iq0[order0[:cut0]], iq0[order0[cut0:]]
+train1, test1 = iq1[order1[:cut1]], iq1[order1[cut1:]]
+
+model_names = ("kde_fixed", "kde_cv", "two_gaussian")
+
+for name in model_names:
+    model, info = fit_readout_model(
+        name,
+        train0,
+        train1,
+        fixed_bandwidth=KDE_FIXED_BANDWIDTH,
+        bandwidth_candidates=KDE_BANDWIDTH_CANDIDATES,
+        cv_folds=KDE_CV_FOLDS,
+    )
+
+    z0, p0 = model(test0)
+    z1, p1 = model(test1)
+
+    accuracy = np.mean(
+        np.concatenate((z0 == 0, z1 == 1))
+    )
+    log_loss = _log_loss_for_labeled_iq(model, test0, test1)
+
+    print(
+        f"Q{physical_q} | {name:12s} "
+        f"accuracy={accuracy:.3%}  "
+        f"held-out log loss={log_loss:.5f}  "
+        f"model info={info}"
+    )
