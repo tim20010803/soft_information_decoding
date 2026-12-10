@@ -28,7 +28,7 @@ KDE_BANDWIDTH_CANDIDATES = (0.3, 0.4, 0.5, 0.6, 0.75, 0.9, 1.1)
 KDE_CV_FOLDS = 5
 
 # "off"、"calibration_tail" 或 "paper_kde_001"
-LEAKAGE_MODE = "paper_kde_001"
+LEAKAGE_MODE = "off"
 LEAKAGE_TAIL_FRACTION = 0.01
 LEAKAGE_DENSITY_THRESHOLD = 0.01
 

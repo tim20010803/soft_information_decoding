@@ -9,18 +9,23 @@ def make_stim_rep3_no_reset(
     p_h_ancilla=(0.0, 0.0),
     p_h_data=(0.0, 0.0, 0.0),
     distance: int = 3,
+    p2_left=None,
+    p2_right=None,
+    idle_pauli_data=None,
 ) -> stim.Circuit:
-    """建立可指定奇數 distance 的 bit-flip repetition-code Stim circuit。
+    """建立可指定奇數 distance 的 no-reset repetition-code Stim circuit。
 
-    Virtual qubits 按 [D0, A0, D1, A1, ..., D_(d-1)] 排列。
+    Virtual qubits:
+        D0, A0, D1, A1, ..., A_(d-2), D_(d-1)
 
-    Measurements:
-        每輪依序量 d-1 個 ancilla，最後量 d 個 data。
-        measurement order:
-        syn_0[0:d-1], syn_1[0:d-1], ..., data[0:d]
+    p2_left[j] 是 D_j--A_j 這條實體 CZ 邊的近似 Stim DEPOLARIZE2 p。
+    p2_right[j] 是 D_(j+1)--A_j 這條實體 CZ 邊的近似 Stim DEPOLARIZE2 p。
 
-    Ancilla 不 reset。p_h_ancilla 和 p_h_data 是量測前 X_ERROR
-    的簡化 hard-flip prior，不是完整硬體 measurement instrument model。
+    idle_pauli_data[j] = (pX, pY, pZ)，是在每輪 data noise 插入點
+    套用到 D_j 的 PAULI_CHANNEL_1 機率。
+
+    若 idle_pauli_data=None，沿用舊的每輪 X_ERROR(p_data_x)。
+    新校準模型請用 p_data_x=0，避免重複計入。
     """
     if distance < 3 or distance % 2 == 0:
         raise ValueError("distance 必須是大於等於 3 的奇數")
@@ -33,68 +38,97 @@ def make_stim_rep3_no_reset(
 
     n_data = distance
     n_ancilla = distance - 1
-
-    p_h_ancilla = tuple(float(p) for p in p_h_ancilla)
-    p_h_data = tuple(float(p) for p in p_h_data)
-
-    if len(p_h_ancilla) != n_ancilla:
-        raise ValueError(
-            f"distance={distance} 需要 {n_ancilla} 個 p_h_ancilla，"
-            f"實際收到 {len(p_h_ancilla)} 個"
-        )
-    if len(p_h_data) != n_data:
-        raise ValueError(
-            f"distance={distance} 需要 {n_data} 個 p_h_data，"
-            f"實際收到 {len(p_h_data)} 個"
-        )
-    if any(not 0 <= p <= 1 for p in (*p_h_ancilla, *p_h_data)):
-        raise ValueError("所有 hard-flip probabilities 必須在 [0, 1]")
-
     data_qubits = [2 * j for j in range(n_data)]
     ancilla_qubits = [2 * j + 1 for j in range(n_ancilla)]
+
+    def probabilities(values, count, fallback, name):
+        values = [fallback] * count if values is None else list(values)
+        if len(values) != count:
+            raise ValueError(f"{name} 預期 {count} 個值，收到 {len(values)}")
+        values = tuple(float(p) for p in values)
+        if any(not 0 <= p <= 1 for p in values):
+            raise ValueError(f"{name} 的每個值都必須在 [0, 1]")
+        return values
+
+    p2_left = probabilities(p2_left, n_ancilla, p2, "p2_left")
+    p2_right = probabilities(p2_right, n_ancilla, p2, "p2_right")
+
+    p_h_ancilla = probabilities(
+        p_h_ancilla, n_ancilla, 0.0, "p_h_ancilla"
+    )
+    p_h_data = probabilities(p_h_data, n_data, 0.0, "p_h_data")
+
+    if idle_pauli_data is not None:
+        if p_data_x != 0:
+            raise ValueError(
+                "指定 idle_pauli_data 時請設 p_data_x=0，避免重複計入"
+            )
+
+        idle_pauli_data = tuple(
+            tuple(float(p) for p in channel)
+            for channel in idle_pauli_data
+        )
+        if len(idle_pauli_data) != n_data:
+            raise ValueError(
+                f"idle_pauli_data 預期 {n_data} 組，"
+                f"收到 {len(idle_pauli_data)} 組"
+            )
+        for j, channel in enumerate(idle_pauli_data):
+            if len(channel) != 3:
+                raise ValueError(
+                    f"idle_pauli_data[{j}] 必須是 (pX, pY, pZ)"
+                )
+            if any(p < 0 or p > 1 for p in channel):
+                raise ValueError(
+                    f"idle_pauli_data[{j}] 的機率必須在 [0, 1]"
+                )
+            if sum(channel) > 1:
+                raise ValueError(
+                    f"idle_pauli_data[{j}] 的 pX+pY+pZ 必須 <= 1"
+                )
 
     circuit = stim.Circuit()
     circuit.append("R", list(range(2 * distance - 1)))
 
     def rec_target(measurement_index: int, measurements_so_far: int):
-        """用絕對 measurement index 建 Stim 的相對 rec target。"""
         return stim.target_rec(measurement_index - measurements_so_far)
 
     for round_index in range(rounds):
-        # 第一層：D_j -> A_j。
-        left_pairs = [
-            qubit
-            for data_qubit, ancilla_qubit in zip(
-                data_qubits[:-1], ancilla_qubits
-            )
-            for qubit in (data_qubit, ancilla_qubit)
-        ]
-        circuit.append("CX", left_pairs)
-        if p2 > 0:
-            circuit.append("DEPOLARIZE2", left_pairs, p2)
+        # 第一層：D_j -> A_j；每條實體 CZ 邊使用自己的近似 prior。
+        for j, ancilla in enumerate(ancilla_qubits):
+            data = data_qubits[j]
+            circuit.append("CX", [data, ancilla])
+            if p2_left[j] > 0:
+                circuit.append("DEPOLARIZE2", [data, ancilla], p2_left[j])
 
         # 第二層：D_(j+1) -> A_j。
-        right_pairs = [
-            qubit
-            for data_qubit, ancilla_qubit in zip(
-                data_qubits[1:], ancilla_qubits
-            )
-            for qubit in (data_qubit, ancilla_qubit)
-        ]
-        circuit.append("CX", right_pairs)
-        if p2 > 0:
-            circuit.append("DEPOLARIZE2", right_pairs, p2)
+        for j, ancilla in enumerate(ancilla_qubits):
+            data = data_qubits[j + 1]
+            circuit.append("CX", [data, ancilla])
+            if p2_right[j] > 0:
+                circuit.append("DEPOLARIZE2", [data, ancilla], p2_right[j])
 
-        # 簡化的每輪 data X-error prior。
-        if p_data_x > 0:
+        # 舊版簡化模型；新 idle model 不應同時啟用這項。
+        if idle_pauli_data is None and p_data_x > 0:
             circuit.append("X_ERROR", data_qubits, p_data_x)
 
-        # Ancilla hard-flip prior：放在該輪 ancilla measurement 前。
+        # 暫定 data idle Pauli channel：每顆 data qubit 各用自己的 T1/T2。
+        if idle_pauli_data is not None:
+            for qubit, (p_x, p_y, p_z) in zip(
+                data_qubits, idle_pauli_data
+            ):
+                if p_x + p_y + p_z > 0:
+                    circuit.append(
+                        "PAULI_CHANNEL_1",
+                        [qubit],
+                        [p_x, p_y, p_z],
+                    )
+
+        # 簡化 hard state-flip prior，放在 ancilla 量測前。
         for qubit, probability in zip(ancilla_qubits, p_h_ancilla):
             if probability > 0:
                 circuit.append("X_ERROR", [qubit], probability)
 
-        # 每輪依 A0, A1, ... 順序量測。
         circuit.append("M", ancilla_qubits)
 
         measurements_so_far = (round_index + 1) * n_ancilla
@@ -104,10 +138,8 @@ def make_stim_rep3_no_reset(
             current_raw = rec_target(current_index, measurements_so_far)
 
             if round_index < 2:
-                # no-reset 電路前兩輪的 detector 定義。
                 circuit.append("DETECTOR", [current_raw])
             else:
-                # 後續 detector：目前 raw XOR 兩輪前的 raw。
                 two_rounds_ago_index = (
                     (round_index - 2) * n_ancilla + ancilla_index
                 )
@@ -122,12 +154,10 @@ def make_stim_rep3_no_reset(
         if probability > 0:
             circuit.append("X_ERROR", [qubit], probability)
 
-    # 最後量測 D0, D1, ..., D_(d-1)。
     circuit.append("M", data_qubits)
 
     measurements_so_far = rounds * n_ancilla + n_data
 
-    # 最終 detector：data 相鄰 pair parity，與最後的 parity extraction 比較。
     for ancilla_index in range(n_ancilla):
         left_data_index = rounds * n_ancilla + ancilla_index
         right_data_index = left_data_index + 1
@@ -152,7 +182,6 @@ def make_stim_rep3_no_reset(
 
         circuit.append("DETECTOR", targets)
 
-    # Logical Z 的一個 data-qubit representative。
     logical_z_index = rounds * n_ancilla
     circuit.append(
         "OBSERVABLE_INCLUDE",

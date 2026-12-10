@@ -58,17 +58,22 @@ def load_npz(path):
         return {key: file[key] for key in file.files}
 
 def paths_for_subchain(distance, subchain_index):
-    """取得指定巢狀子鏈的 QEC、校準與 pair-rate 檔案。"""
+    if distance == 7 and subchain_index == 0:
+        return (
+            DATA_DIR / "rep7_no_reset_50round_iq.npz",
+            DATA_DIR / "readout_calibration_d7_latest.npz",
+            DATA_DIR / "midcircuit_calibration_d7_latest.npz",
+            DATA_DIR / "pair_flip_rates_d7_20261208_170051.json",
+        )
+
     tag = f"d{distance}_subchain_{subchain_index}"
-
-    qec_file = DATA_DIR / (
-        f"rep{distance}_no_reset_50round_subchain_{subchain_index}_iq.npz"
+    return (
+        DATA_DIR
+        / f"rep{distance}_no_reset_50round_subchain_{subchain_index}_iq.npz",
+        DATA_DIR / f"readout_calibration_{tag}.npz",
+        DATA_DIR / f"midcircuit_calibration_{tag}.npz",
+        DATA_DIR / f"pair_flip_rates_{tag}.json",
     )
-    terminal_file = DATA_DIR / f"readout_calibration_{tag}.npz"
-    mid_file = DATA_DIR / f"midcircuit_calibration_{tag}.npz"
-    rates_file = DATA_DIR / f"pair_flip_rates_{tag}.json"
-
-    return qec_file, terminal_file, mid_file, rates_file
 
 def load_pair_rates(rates_path, ancilla_qubits, data_qubits):
     """依 physical qubit ID 從指定子鏈 JSON 取得 p_s、p_h。"""
@@ -107,6 +112,100 @@ def load_pair_rates(rates_path, ancilla_qubits, data_qubits):
 
     return p_s_ancilla, p_h_ancilla, p_s_data, p_h_data
 
+def load_calibrated_circuit_noise(
+    chain,
+    snapshot_path,
+    tau_scale=1.0,
+    cz_scale=1.0,
+):
+    """由 d=7 job snapshot 產生每條 CZ edge 和每顆 data 的近似 noise。
+
+    假設：
+    - backend gate_error 當作 average gate infidelity r。
+    - 兩量子位元 gate noise 近似為 isotropic depolarizing。
+    - p_Stim 約為 5r/4。
+    - tau 以 ancilla readout_length 的平均值代理，再乘 tau_scale。
+    """
+    snapshot = json.loads(
+        Path(snapshot_path).read_text(encoding="utf-8")
+    )
+
+    chain = [int(q) for q in chain]
+    data_qubits = chain[::2]
+    ancilla_qubits = chain[1::2]
+    n_ancilla = len(ancilla_qubits)
+    
+    def edge_p(q0, q1):
+        # Snapshot key 保留 transpile 輸出的 pair 順序。
+        # 查詢時同時嘗試正向與反向，不要用 qubit 數字大小排序。
+        forward_key = f"{q0}-{q1}"
+        reverse_key = f"{q1}-{q0}"
+
+        item = snapshot["cz"].get(forward_key)
+        if item is None:
+            item = snapshot["cz"].get(reverse_key)
+
+        if item is None:
+            raise KeyError(
+                f"snapshot 缺少 CZ edge {q0}-{q1} "
+                f"（也找過反向 {q1}-{q0}）"
+            )
+
+        # 假設 gate_error 是 average infidelity，並近似為
+        # isotropic two-qubit depolarizing channel。
+        r = float(item["gate_error"])
+        p = 1.25 * r * cz_scale
+
+        if not 0 <= p <= 1:
+            raise ValueError(f"CZ {q0}-{q1} 得到無效 Stim p={p}")
+
+        return p
+
+    # Stabilizer j 的兩條 physical edges：
+    # D_j--A_j 和 D_(j+1)--A_j。
+    p2_left = [
+        edge_p(data_qubits[j], ancilla_qubits[j])
+        for j in range(n_ancilla)
+    ]
+    p2_right = [
+        edge_p(data_qubits[j + 1], ancilla_qubits[j])
+        for j in range(n_ancilla)
+    ]
+
+    tau = tau_scale * float(np.mean([
+        float(snapshot["qubits"][str(q)]["readout_length_seconds"])
+        for q in ancilla_qubits
+    ]))
+
+    idle_pauli_data = []
+    for q in data_qubits:
+        props = snapshot["qubits"][str(q)]
+        t1 = float(props["T1_seconds"])
+        t2 = float(props["T2_seconds"])
+
+        one_minus_e1 = 1.0 - np.exp(-tau / t1)
+        one_minus_e2 = 1.0 - np.exp(-tau / t2)
+
+        p_x = one_minus_e1 / 4.0
+        p_y = p_x
+        p_z = one_minus_e2 / 2.0 - one_minus_e1 / 4.0
+
+        if p_z < -1e-12:
+            raise ValueError(
+                f"Q{q}: 算出負的 pZ={p_z}; 請檢查 T1/T2/tau"
+            )
+        p_z = max(0.0, p_z)
+
+        idle_pauli_data.append((p_x, p_y, p_z))
+
+    return {
+        "p2_left": np.asarray(p2_left, dtype=float),
+        "p2_right": np.asarray(p2_right, dtype=float),
+        "idle_pauli_data": tuple(idle_pauli_data),
+        "tau_seconds": tau,
+        "cz_scale": float(cz_scale),
+        "tau_scale": float(tau_scale),
+    }
 
 def calibration_train_test(iq0, iq1, seed):
     """固定切出 80% 訓練、20% held-out 校準資料。"""
@@ -334,7 +433,7 @@ def report_ps_calibration(z0, p0, z1, p1, label, bins=8):
         )
 
 
-def main(distance, subchain_index):
+def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0):
     distance = int(distance)
     subchain_index = int(subchain_index)
 
@@ -348,17 +447,63 @@ def main(distance, subchain_index):
     terminal = load_npz(terminal_file)
     mid = load_npz(mid_file)
 
-    if "physical_chain" not in qec:
-        raise ValueError(f"{qec_file} 沒有 physical_chain metadata")
+    if "physical_chain" in qec:
+        chain = [int(q) for q in qec["physical_chain"]]
+    elif "physical_qubits" in qec:
+        # 原始 fetch archive 使用 physical_qubits 這個欄位名稱。
+        chain = [int(q) for q in qec["physical_qubits"]]
+    else:
+        raise ValueError(
+            f"{qec_file} 沒有 physical_chain 或 physical_qubits metadata；"
+            f"實際 keys={sorted(qec)}"
+        )
 
-    chain = [int(q) for q in qec["physical_chain"]]
+    if len(chain) != 2 * distance - 1:
+        raise ValueError(
+            f"d={distance} chain 長度應為 {2 * distance - 1}，"
+            f"實際為 {len(chain)}: {chain}"
+        )
+
     data_qubits = chain[::2]
     ancilla_qubits = chain[1::2]
+    terminal_qubits = [int(q) for q in terminal["physical_qubits"]]
+    mid_qubits = [int(q) for q in mid["physical_qubits"]]
+
+    if terminal_qubits != data_qubits:
+        raise ValueError(
+            f"QEC data qubits {data_qubits} 與 terminal calibration "
+            f"{terminal_qubits} 順序不一致"
+        )
+    if mid_qubits != ancilla_qubits:
+        raise ValueError(
+            f"QEC ancilla qubits {ancilla_qubits} 與 measure_2 calibration "
+            f"{mid_qubits} 順序不一致"
+        )
 
     if len(chain) != 2 * distance - 1:
         raise ValueError(
             f"d={distance} 子鏈 chain 長度錯誤：{chain}"
         )
+
+    snapshot_path = (
+        DATA_DIR
+        / "noise_snapshots"
+        / "d7_qec_dcbsos247qes73bna790_properties.json"
+    )
+
+    circuit_noise = load_calibrated_circuit_noise(
+        chain=chain,
+        snapshot_path=snapshot_path,
+        tau_scale=tau_scale,
+        cz_scale=cz_scale,
+    )
+
+
+    print("CZ p left:", circuit_noise["p2_left"])
+    print("CZ p right:", circuit_noise["p2_right"])
+    print("Idle tau used (us):", circuit_noise["tau_seconds"] * 1e6)
+    print("Idle Pauli rates per data qubit:", circuit_noise["idle_pauli_data"])
+
 
     rounds = int(np.asarray(qec["rounds"]).item())
     shots = len(qec["data"])
@@ -495,10 +640,19 @@ def main(distance, subchain_index):
     stim_circuit = make_stim_rep3_no_reset(
         rounds=rounds,
         distance=distance,
-        p2=STIM_P2_DEPOLARIZE,
-        p_data_x=STIM_DATA_X_ERROR,
+
+        # 不再套用 placeholder scalar p2/p_data_x。
+        p2=0.0,
+        p_data_x=0.0,
+
+        # 仍沿用校準的 hard-flip rates。
         p_h_ancilla=p_h_ancilla,
         p_h_data=p_h_data,
+
+        # 新增 per-edge CZ 與 per-data idle channel。
+        p2_left=circuit_noise["p2_left"],
+        p2_right=circuit_noise["p2_right"],
+        idle_pauli_data=circuit_noise["idle_pauli_data"],
     )
 
     if stim_circuit.num_measurements != expected_measurements:
@@ -529,6 +683,20 @@ def main(distance, subchain_index):
         "p_h_ancilla": p_h_ancilla,
         "p_s_data": p_s_data,
         "p_h_data": p_h_data,
+        "subchain_index": np.asarray(subchain_index),
+        "noise_model": np.asarray("calibrated_cz_idle_v1"),
+        "noise_snapshot": np.asarray(
+            "d7_qec_dcbsos247qes73bna790_properties.json"
+        ),
+        "tau_scale": np.asarray(tau_scale),
+        "cz_scale": np.asarray(cz_scale),
+        "tau_seconds": np.asarray(circuit_noise["tau_seconds"]),
+        "p2_left": circuit_noise["p2_left"],
+        "p2_right": circuit_noise["p2_right"],
+        "idle_pauli_data": np.asarray(
+            circuit_noise["idle_pauli_data"], dtype=float
+        ),
+
     }
 
     for model_name in MODEL_NAMES:
@@ -592,6 +760,14 @@ def main(distance, subchain_index):
         if p_static.shape != (expected_measurements,):
             raise ValueError(f"p_static shape 錯誤：{p_static.shape}")
 
+        print("Leakage mode:", LEAKAGE_MODE)
+
+        if LEAKAGE_MODE == "off" and flags.any():
+            raise RuntimeError(
+                "LEAKAGE_MODE='off'，但 flags 卻有 True；停止解碼"
+            )
+
+
         static_fail = np.asarray(
             matcher.decode_static(measurements, p_static),
             dtype=bool,
@@ -645,37 +821,58 @@ def main(distance, subchain_index):
         output[f"{model_name}_observables"] = observables
         output[f"{model_name}_static_fail"] = static_fail
         output[f"{model_name}_dynamic_fail"] = dynamic_fail
+        output["noise_model"] = np.asarray("calibrated_cz_idle_v1")
+        output["noise_snapshot"] = np.asarray(
+            "d7_qec_dcbsos247qes73bna790_properties.json"
+        )
+        output["tau_scale"] = np.asarray(1.0)
+        output["cz_scale"] = np.asarray(1.0)
+        output["tau_seconds"] = np.asarray(circuit_noise["tau_seconds"])
+        output["p2_left"] = circuit_noise["p2_left"]
+        output["p2_right"] = circuit_noise["p2_right"]
+        output["idle_pauli_data"] = np.asarray(
+            circuit_noise["idle_pauli_data"], dtype=float
+        )
+
 
     output_file = (
         DATA_DIR
-        / f"rep{distance}_no_reset_50round_subchain_{subchain_index}_"
-        f"{LEAKAGE_MODE}_{'_'.join(MODEL_NAMES)}_decode.npz"
+        / f"rep{distance}_sub{subchain_index}_"
+        f"calczidle_v1_leak{LEAKAGE_MODE}_"
+        f"tau{tau_scale:g}_cz{cz_scale:g}_"
+        f"{'_'.join(MODEL_NAMES)}.npz"
     )
 
     np.savez_compressed(output_file, **output)
     print("\nSaved:", output_file)
 
 if __name__ == "__main__":
-    # 先確認 8 組輸入都存在，避免解到一半才發現缺檔。
-    jobs = [
-        *((5, i) for i in range(3)),
-        *((3, i) for i in range(5)),
-    ]
+    distance, subchain_index = 7, 0
 
-    for distance, subchain_index in jobs:
-        paths = paths_for_subchain(distance, subchain_index)
-        missing = [str(path) for path in paths if not path.exists()]
-        if missing:
-            raise FileNotFoundError(
-                f"d={distance} subchain={subchain_index} 缺少檔案：\n"
-                + "\n".join(missing)
-            )
-
-    print("All 8 subchain inputs found. Starting offline decoding.")
-
-    for distance, subchain_index in jobs:
-        print(
-            f"\n\n######## d={distance}, "
-            f"subchain={subchain_index} ########"
+    # 先確認這一組 d=7 輸入存在。
+    paths = paths_for_subchain(distance, subchain_index)
+    missing = [str(path) for path in paths if not path.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "缺少 d=7 輸入檔：\n" + "\n".join(missing)
         )
-        main(distance, subchain_index)
+
+    scales = (0.5, 1.0, 2.0)
+
+    print(
+        f"Starting {len(scales) ** 2} offline prior-sensitivity runs "
+        f"for d={distance}, subchain={subchain_index}."
+    )
+
+    for tau_scale in scales:
+        for cz_scale in scales:
+            print(
+                f"\n\n######## d={distance}, subchain={subchain_index}, "
+                f"tau_scale={tau_scale}, cz_scale={cz_scale} ########"
+            )
+            main(
+                distance,
+                subchain_index,
+                tau_scale=tau_scale,
+                cz_scale=cz_scale,
+            )
