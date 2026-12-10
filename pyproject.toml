@@ -6,7 +6,17 @@ readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "MauriceDHanisch", email = "maurhanisch@gmail.com" }]
 requires-python = ">=3.12"
-dependencies = ["matplotlib>=3.11.2", "numpy>=2.5.3", "pandas>=3.0.6", "pymatching>=2.4.0", "scipy>=1.18.1", "stim>=1.16.0"]
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.3",
+    "pandas>=3.0.6",
+    "pymatching>=2.4.0",
+    "qiskit>=2.6.2",
+    "qiskit-ibm-runtime>=0.52.1",
+    "scipy>=1.18.1",
+    "stim>=1.16.0",
+    "truststore>=0.10.5",
+]
 
 [dependency-groups]
 dev = [

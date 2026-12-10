@@ -1,0 +1,34 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+data = np.load("qpu_soft_qec/data/readout_calibration.npz")
+iq0 = data["iq0"]
+iq1 = data["iq1"]
+qubits = data["physical_qubits"]
+
+fig, axes = plt.subplots(4, 4, figsize=(14, 11))
+axes = axes.ravel()
+
+for i, q in enumerate(qubits):
+    axes[i].scatter(
+        iq0[:, i].real, iq0[:, i].imag,
+        s=5, alpha=0.5, label="prepared |0>"
+    )
+    axes[i].scatter(
+        iq1[:, i].real, iq1[:, i].imag,
+        s=5, alpha=0.5, label="prepared |1>"
+    )
+    axes[i].set_title(f"Physical qubit {q}")
+    axes[i].set_xlabel("I")
+    axes[i].set_ylabel("Q")
+    axes[i].axis("equal")
+    axes[i].grid(alpha=0.25)
+
+# 最後三格沒有 qubit，隱藏
+for ax in axes[len(qubits):]:
+    ax.set_visible(False)
+
+axes[0].legend(markerscale=2)
+fig.suptitle("IBM Chicago: kerneled IQ calibration clouds")
+fig.tight_layout()
+plt.show()

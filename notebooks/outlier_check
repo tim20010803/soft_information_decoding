@@ -1,0 +1,121 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+from softinfo import postselect
+from qpu_soft_qec.analysis.readout_models import fit_readout_model
+from qpu_soft_qec.config import (
+    KDE_BANDWIDTH_CANDIDATES,
+    KDE_CV_FOLDS,
+    KDE_FIXED_BANDWIDTH,
+    LEAKAGE_TAIL_FRACTION,
+)
+
+QEC_FILE = "qpu_soft_qec/data/rep3_no_reset_5round_iq.npz"
+TERMINAL_FILE = "qpu_soft_qec/data/readout_calibration_latest.npz"
+MID_FILE = "qpu_soft_qec/data/midcircuit_calibration_latest.npz"
+
+ANCILLA_QUBITS = [87, 98]
+DATA_QUBITS = [86, 97, 99]
+MODEL_NAME = "two_gaussian"
+SEED = 2026
+
+def read_npz(path):
+    with np.load(path, allow_pickle=False) as f:
+        return {k: f[k] for k in f.files}
+
+def split_cal(iq0, iq1, seed):
+    rng = np.random.default_rng(seed)
+    order0 = rng.permutation(len(iq0))
+    order1 = rng.permutation(len(iq1))
+    cut0 = int(0.8 * len(iq0))
+    cut1 = int(0.8 * len(iq1))
+    return iq0[order0[:cut0]], iq0[order0[cut0:]], \
+           iq1[order1[:cut1]], iq1[order1[cut1:]]
+
+qec = read_npz(QEC_FILE)
+terminal = read_npz(TERMINAL_FILE)
+mid = read_npz(MID_FILE)
+
+rounds = int(qec["rounds"])
+rng = np.random.default_rng(SEED)
+
+fig, axes = plt.subplots(1, 5, figsize=(20, 4))
+
+channels = [
+    ("ancilla", 87),
+    ("ancilla", 98),
+    ("data", 86),
+    ("data", 97),
+    ("data", 99),
+]
+
+for ax, (kind, qubit) in zip(axes, channels):
+    if kind == "ancilla":
+        cal = mid
+        cal_col = list(map(int, mid["physical_qubits"])).index(qubit)
+        iq0, iq1 = postselect(
+            cal["first0"][:, cal_col], cal["second0"][:, cal_col],
+            cal["first1"][:, cal_col], cal["second1"][:, cal_col],
+        )
+        qec_iq = np.concatenate(
+            [qec[f"syn_{r}"][:, ANCILLA_QUBITS.index(qubit)] for r in range(rounds)]
+        )
+        title_suffix = "measure_2"
+    else:
+        cal = terminal
+        cal_col = list(map(int, terminal["physical_qubits"])).index(qubit)
+        iq0, iq1 = postselect(
+            cal["first0"][:, cal_col], cal["second0"][:, cal_col],
+            cal["first1"][:, cal_col], cal["second1"][:, cal_col],
+        )
+        qec_iq = qec["data"][:, DATA_QUBITS.index(qubit)]
+        title_suffix = "terminal"
+
+    train0, test0, train1, test1 = split_cal(iq0, iq1, SEED + qubit)
+
+    model, _ = fit_readout_model(
+        MODEL_NAME,
+        train0,
+        train1,
+        fixed_bandwidth=KDE_FIXED_BANDWIDTH,
+        bandwidth_candidates=KDE_BANDWIDTH_CANDIDATES,
+        cv_folds=KDE_CV_FOLDS,
+    )
+
+    if not hasattr(model, "fit_outlier_threshold"):
+        raise TypeError("目前這段繪圖程式需要支援 outlier_mask 的 two_gaussian 模型")
+
+    # 用 held-out 校準資料設定 1% 低密度門檻。
+    threshold = model.fit_outlier_threshold(
+        test0,
+        test1,
+        tail_fraction=LEAKAGE_TAIL_FRACTION,
+    )
+
+    qec_flags = model.outlier_mask(qec_iq)
+    flagged = qec_iq[qec_flags]
+    normal = qec_iq[~qec_flags]
+
+    # 為避免 QEC 點過多，只抽樣顯示最多 1500 個未標記點；
+    # flagged 點全部畫出。
+    if len(normal) > 1500:
+        normal = normal[rng.choice(len(normal), 1500, replace=False)]
+
+    ax.scatter(iq0.real, iq0.imag, s=8, alpha=0.25, color="tab:blue", label="cal |0>")
+    ax.scatter(iq1.real, iq1.imag, s=8, alpha=0.25, color="tab:orange", label="cal |1>")
+    ax.scatter(normal.real, normal.imag, s=8, alpha=0.12, color="black", label="QEC, unflagged")
+    ax.scatter(flagged.real, flagged.imag, s=35, marker="x", color="red", label="QEC, flagged")
+
+    ax.set_title(
+        f"Q{qubit} {title_suffix}\n"
+        f"flagged {qec_flags.sum()}/{len(qec_iq)}"
+    )
+    ax.set_xlabel("I")
+    ax.set_ylabel("Q")
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.grid(alpha=0.2)
+
+axes[0].legend(fontsize=7)
+fig.suptitle("Calibration IQ clouds with QEC outlier flags")
+fig.tight_layout()
+plt.show()

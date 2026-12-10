@@ -1,0 +1,126 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from softinfo import postselect
+from qpu_soft_qec.analysis.readout_models import fit_readout_model
+from qpu_soft_qec.config import (
+    KDE_BANDWIDTH_CANDIDATES,
+    KDE_CV_FOLDS,
+    KDE_FIXED_BANDWIDTH,
+)
+
+MODEL_NAMES = ("kde_fixed", "kde_cv", "two_gaussian")
+SEED = 2026
+
+with np.load("qpu_soft_qec/data/readout_calibration.npz") as data:
+    first0 = data["first0"]
+    second0 = data["second0"]
+    first1 = data["first1"]
+    second1 = data["second1"]
+    physical_qubits = data["physical_qubits"].astype(int)
+
+rows = []
+
+for j, physical_q in enumerate(physical_qubits):
+    # 每顆 qubit 個別 post-select；不混合不同 qubit 的 IQ 資料。
+    iq0, iq1 = postselect(
+        first0[:, j], second0[:, j],
+        first1[:, j], second1[:, j],
+    )
+
+    # 固定切分，讓三種模型用完全相同的測試點。
+    rng = np.random.default_rng(SEED + int(physical_q))
+    order0 = rng.permutation(len(iq0))
+    order1 = rng.permutation(len(iq1))
+
+    cut0 = int(0.8 * len(iq0))
+    cut1 = int(0.8 * len(iq1))
+
+    train0, test0 = iq0[order0[:cut0]], iq0[order0[cut0:]]
+    train1, test1 = iq1[order1[:cut1]], iq1[order1[cut1:]]
+
+    for model_name in MODEL_NAMES:
+        model, info = fit_readout_model(
+            model_name,
+            train0,
+            train1,
+            fixed_bandwidth=KDE_FIXED_BANDWIDTH,
+            bandwidth_candidates=KDE_BANDWIDTH_CANDIDATES,
+            cv_folds=KDE_CV_FOLDS,
+        )
+
+        # 暫時關閉 leakage override，先比較密度模型本身；
+        # 三種模型都用相同測試點和評估方式。
+        z0, p0 = model(test0, leakage=False)
+        z1, p1 = model(test1, leakage=False)
+
+        predicted = np.concatenate([z0, z1])
+        truth = np.concatenate([
+            np.zeros(len(z0), dtype=np.uint8),
+            np.ones(len(z1), dtype=np.uint8),
+        ])
+        p_soft = np.concatenate([p0, p1])
+
+        # p_soft 是「模型所選分類」的 soft flip probability。
+        # 轉為 P(class=1)，再計算 log loss 與 Brier score。
+        prob_class1 = np.where(predicted == 1, 1 - p_soft, p_soft)
+        prob_class1 = np.clip(prob_class1, 1e-12, 1 - 1e-12)
+
+        log_loss = -np.mean(
+            truth * np.log(prob_class1)
+            + (1 - truth) * np.log(1 - prob_class1)
+        )
+        brier = np.mean((prob_class1 - truth) ** 2)
+
+        rows.append({
+            "qubit": int(physical_q),
+            "model": model_name,
+            "accuracy": np.mean(predicted == truth),
+            "log_loss": log_loss,
+            "brier": brier,
+            "errors": int(np.sum(predicted != truth)),
+            "test_shots": len(truth),
+            "model_info": str(info),
+        })
+
+results = pd.DataFrame(rows)
+
+# 每種模型在 13 顆 qubit 的平均表現
+summary = (
+    results.groupby("model")
+    .agg(
+        mean_accuracy=("accuracy", "mean"),
+        mean_log_loss=("log_loss", "mean"),
+        mean_brier=("brier", "mean"),
+        total_test_errors=("errors", "sum"),
+    )
+    .sort_values("mean_log_loss")
+)
+
+print("Average across 13 physical qubits:")
+print(summary.to_string())
+
+print("\nPer-qubit results:")
+print(
+    results.pivot(
+        index="qubit",
+        columns="model",
+        values=["accuracy", "log_loss", "errors"],
+    ).to_string()
+)
+
+# 儲存本機分析結果，不會提交到 GitHub 或送 QPU。
+output = "qpu_soft_qec/data/readout_model_comparison.csv"
+results.to_csv(output, index=False)
+print("\nSaved:", output)
+
+# 展示圖：各模型在 13 顆 qubit 上的 held-out log loss
+fig, ax = plt.subplots(figsize=(8, 4))
+results.boxplot(column="log_loss", by="model", ax=ax, grid=False)
+ax.set_title("Held-out readout log loss across 13 qubits")
+ax.set_xlabel("Readout model")
+ax.set_ylabel("Log loss (lower is better)")
+plt.suptitle("")
+plt.tight_layout()
+plt.show()

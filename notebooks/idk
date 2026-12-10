@@ -1,0 +1,28 @@
+import numpy as np
+
+from qpu_soft_qec.decoding.stim_rep3 import make_stim_rep3_no_reset
+
+circuit = make_stim_rep3_no_reset(
+    rounds=5,
+    p2=0,
+    p_data_x=0,
+)
+
+# 模擬 D0 在第 0、1 輪之間發生 X：
+# raw syndrome 的 ancilla-0 讀值之後交替；最終 data 是 100。
+measurements = np.array([[
+    0, 0,   # round 0 raw ancilla
+    1, 0,   # round 1
+    0, 0,   # round 2
+    1, 0,   # round 3
+    0, 0,   # round 4
+    1, 0, 0 # final data
+]], dtype=bool)
+
+detectors, observables = circuit.compile_m2d_converter().convert(
+    measurements=measurements,
+    separate_observables=True,
+)
+
+print("detectors:", np.flatnonzero(detectors[0]))
+print("observable:", observables[0].astype(int))

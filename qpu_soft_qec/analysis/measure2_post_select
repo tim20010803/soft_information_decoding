@@ -1,0 +1,110 @@
+import numpy as np
+import pandas as pd
+
+from softinfo import postselect
+from qpu_soft_qec.analysis.readout_models import fit_readout_model
+from qpu_soft_qec.config import (
+    KDE_BANDWIDTH_CANDIDATES,
+    KDE_CV_FOLDS,
+    KDE_FIXED_BANDWIDTH,
+)
+
+CALIBRATION_FILE = "qpu_soft_qec/data/midcircuit_calibration_iq.npz"
+MODEL_NAMES = ("kde_fixed", "kde_cv", "two_gaussian")
+
+with np.load(CALIBRATION_FILE) as data:
+    first0 = data["first0"]
+    second0 = data["second0"]
+    first1 = data["first1"]
+    second1 = data["second1"]
+    ancilla_qubits = data["physical_qubits"].astype(int)
+
+rows = []
+
+for j, physical_q in enumerate(ancilla_qubits):
+    # 對這顆 ancilla 做 post-selection。
+    # 保留第一次讀出的 IQ，分別作為已知 |0> 和 |1> 樣本。
+    iq0, iq1 = postselect(
+        first0[:, j],
+        second0[:, j],
+        first1[:, j],
+        second1[:, j],
+    )
+
+    print(
+        f"Q{physical_q}: "
+        f"|0> kept {len(iq0)}/{len(first0)}, "
+        f"|1> kept {len(iq1)}/{len(first1)}"
+    )
+
+    # 固定 train/test 切分，三種模型共用相同測試資料。
+    rng = np.random.default_rng(2026 + int(physical_q))
+    order0 = rng.permutation(len(iq0))
+    order1 = rng.permutation(len(iq1))
+
+    cut0 = int(0.8 * len(iq0))
+    cut1 = int(0.8 * len(iq1))
+
+    train0, test0 = iq0[order0[:cut0]], iq0[order0[cut0:]]
+    train1, test1 = iq1[order1[:cut1]], iq1[order1[cut1:]]
+
+    for model_name in MODEL_NAMES:
+        model, info = fit_readout_model(
+            model_name,
+            train0,
+            train1,
+            fixed_bandwidth=KDE_FIXED_BANDWIDTH,
+            bandwidth_candidates=KDE_BANDWIDTH_CANDIDATES,
+            cv_folds=KDE_CV_FOLDS,
+        )
+
+        # 先不套 leakage 規則，公平比較三種密度模型。
+        z0, p0 = model(test0, leakage=False)
+        z1, p1 = model(test1, leakage=False)
+
+        predicted = np.concatenate([z0, z1])
+        truth = np.concatenate([
+            np.zeros(len(z0), dtype=np.uint8),
+            np.ones(len(z1), dtype=np.uint8),
+        ])
+        p_soft = np.concatenate([p0, p1])
+
+        # 將「被選分類的 flip probability」轉成 P(class=1)。
+        prob1 = np.where(predicted == 1, 1 - p_soft, p_soft)
+        prob1 = np.clip(prob1, 1e-12, 1 - 1e-12)
+
+        log_loss = -np.mean(
+            truth * np.log(prob1)
+            + (1 - truth) * np.log(1 - prob1)
+        )
+
+        rows.append({
+            "ancilla": int(physical_q),
+            "model": model_name,
+            "accuracy": np.mean(predicted == truth),
+            "log_loss": log_loss,
+            "errors": int(np.sum(predicted != truth)),
+            "test_points": len(truth),
+            "bandwidth": info.get("bandwidth"),
+        })
+
+results = pd.DataFrame(rows)
+
+print("\nPer-ancilla results:")
+print(results.to_string(index=False))
+
+print("\nSummary:")
+summary = (
+    results.groupby("model")
+    .agg(
+        mean_accuracy=("accuracy", "mean"),
+        mean_log_loss=("log_loss", "mean"),
+        total_errors=("errors", "sum"),
+    )
+    .sort_values("mean_log_loss")
+)
+print(summary)
+
+output_file = "qpu_soft_qec/data/midcircuit_model_comparison.csv"
+results.to_csv(output_file, index=False)
+print("\nSaved:", output_file)

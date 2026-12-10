@@ -1,0 +1,42 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+path = "qpu_soft_qec/data/midcircuit_calibration_iq.npz"
+
+with np.load(path) as data:
+    iq00 = data["iq00"]
+    iq11 = data["iq11"]
+    physical_qubits = data["physical_qubits"].astype(int)
+
+fig, axs = plt.subplots(1, 2, figsize=(10, 5))
+
+for j, (ax, physical_q) in enumerate(zip(axs, physical_qubits)):
+    # prepare |00> 時，這顆 ancilla 應準備為 |0>
+    iq0 = iq00[:, j]
+
+    # prepare |11> 時，這顆 ancilla 應準備為 |1>
+    iq1 = iq11[:, j]
+
+    ax.scatter(iq0.real, iq0.imag, s=10, alpha=0.55, label="prepared |0>")
+    ax.scatter(iq1.real, iq1.imag, s=10, alpha=0.55, label="prepared |1>")
+
+    # 取兩群合併範圍，設成正方形，並讓 I/Q 單位長度一致
+    points = np.concatenate([iq0, iq1])
+    center_i = (points.real.min() + points.real.max()) / 2
+    center_q = (points.imag.min() + points.imag.max()) / 2
+    half = max(
+        (points.real.max() - points.real.min()) / 2,
+        (points.imag.max() - points.imag.min()) / 2,
+    ) * 1.05
+
+    ax.set_xlim(center_i - half, center_i + half)
+    ax.set_ylim(center_q - half, center_q + half)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_title(f"Ancilla Q{physical_q}: measure_2 IQ")
+    ax.set_xlabel("I")
+    ax.set_ylabel("Q")
+    ax.grid(alpha=0.3)
+    ax.legend()
+
+plt.tight_layout()
+plt.show()

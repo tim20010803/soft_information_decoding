@@ -4,3 +4,5 @@ data/raw/
 data/rerun/
 figures/
 refs/
+qpu_soft_qec/data/
+qpu_soft_qec/ibm_connection.py
