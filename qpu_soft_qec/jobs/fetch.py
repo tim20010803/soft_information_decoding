@@ -11,6 +11,7 @@ from qpu_soft_qec.ibm_connection import connect_to_ibm
 from qpu_soft_qec.config import (
     BACKEND_NAME,
     DISTANCE,
+    LOGICAL_STATE,
     PHYSICAL_QUBITS,
     QEC_JOB_ID_FILE,
     QEC_RESULT_FILE,
@@ -33,6 +34,7 @@ def main():
 
     print("Backend:", BACKEND_NAME)
     print("Distance:", DISTANCE)
+    print("Logical state:", LOGICAL_STATE)
     print("Rounds:", ROUNDS)
     print("Job ID:", job_id)
     print("Status:", status_name)
@@ -85,7 +87,7 @@ def main():
         rounds=ROUNDS,
         shots=SHOTS,
         physical_qubits=np.asarray(PHYSICAL_QUBITS),
-        logical_state=0,
+        logical_state=np.asarray(LOGICAL_STATE),
     )
     print("Saved:", output_path)
 

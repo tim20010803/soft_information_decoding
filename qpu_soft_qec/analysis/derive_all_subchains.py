@@ -5,7 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
-from qpu_soft_qec.config import physical_chain_for_distance
+from qpu_soft_qec.config import (
+    LOGICAL_STATE,
+    physical_chain_for_distance,
+    state_tag,
+)
 
 
 DATA_DIR = Path("qpu_soft_qec/data")
@@ -13,7 +17,9 @@ DATA_DIR = Path("qpu_soft_qec/data")
 SOURCE_DISTANCE = 7
 SOURCE_CHAIN = physical_chain_for_distance(SOURCE_DISTANCE)
 
-QEC_SOURCE = DATA_DIR / "rep7_no_reset_50round_iq.npz"
+# 邏輯態沿用 config.LOGICAL_STATE；calibration 與 pair rates 各態共用。
+TAG = state_tag(LOGICAL_STATE)
+QEC_SOURCE = DATA_DIR / f"rep7_no_reset_50round{TAG}_iq.npz"
 TERMINAL_SOURCE = DATA_DIR / "readout_calibration_d7_latest.npz"
 MID_SOURCE = DATA_DIR / "midcircuit_calibration_d7_latest.npz"
 PAIR_RATES_SOURCE = DATA_DIR / "pair_flip_rates_d7_20261208_170051.json"
@@ -112,7 +118,7 @@ def main():
             })
 
             qec_out = DATA_DIR / (
-                f"rep{target_distance}_no_reset_{rounds}round_"
+                f"rep{target_distance}_no_reset_{rounds}round{TAG}_"
                 f"subchain_{window_index}_iq.npz"
             )
             np.savez_compressed(qec_out, **derived_qec)

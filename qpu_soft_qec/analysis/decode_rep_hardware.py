@@ -14,12 +14,15 @@ from qpu_soft_qec.config import (
     KDE_FIXED_BANDWIDTH,
     LEAKAGE_MODE,
     LEAKAGE_TAIL_FRACTION,
+    LOGICAL_STATE,
     PHYSICAL_CHAIN,
     QEC_RESULT_FILE,
     STIM_DATA_X_ERROR,
     STIM_P2_DEPOLARIZE,
     physical_chain_for_distance,
+    state_tag,
 )
+import argparse
 import json
 from pathlib import Path
 
@@ -57,10 +60,12 @@ def load_npz(path):
     with np.load(path, allow_pickle=False) as file:
         return {key: file[key] for key in file.files}
 
-def paths_for_subchain(distance, subchain_index):
+def paths_for_subchain(distance, subchain_index, logical_state="Z0"):
+    """QEC 檔依邏輯態加標籤；calibration 與 pair rates 各態共用。"""
+    tag_state = state_tag(logical_state)
     if distance == 7 and subchain_index == 0:
         return (
-            DATA_DIR / "rep7_no_reset_50round_iq.npz",
+            DATA_DIR / f"rep7_no_reset_50round{tag_state}_iq.npz",
             DATA_DIR / "readout_calibration_d7_latest.npz",
             DATA_DIR / "midcircuit_calibration_d7_latest.npz",
             DATA_DIR / "pair_flip_rates_d7_20261208_170051.json",
@@ -69,7 +74,7 @@ def paths_for_subchain(distance, subchain_index):
     tag = f"d{distance}_subchain_{subchain_index}"
     return (
         DATA_DIR
-        / f"rep{distance}_no_reset_50round_subchain_{subchain_index}_iq.npz",
+        / f"rep{distance}_no_reset_50round{tag_state}_subchain_{subchain_index}_iq.npz",
         DATA_DIR / f"readout_calibration_{tag}.npz",
         DATA_DIR / f"midcircuit_calibration_{tag}.npz",
         DATA_DIR / f"pair_flip_rates_{tag}.json",
@@ -433,17 +438,34 @@ def report_ps_calibration(z0, p0, z1, p1, label, bins=8):
         )
 
 
-def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0):
+def archive_state(qec):
+    """讀 QEC archive 的邏輯態；舊檔存的是整數 0（=Z0）。"""
+    if "logical_state" not in qec:
+        return "Z0"
+    value = np.asarray(qec["logical_state"]).item()
+    if isinstance(value, (bytes, str)):
+        return value.decode() if isinstance(value, bytes) else value
+    return {0: "Z0", 1: "Z1"}[int(value)]
+
+
+def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0,
+         logical_state="Z0"):
     distance = int(distance)
     subchain_index = int(subchain_index)
 
     qec_file, terminal_file, mid_file, rates_file = paths_for_subchain(
         distance,
         subchain_index,
+        logical_state,
     )
 
     # 先載入 archive，再從 QEC archive 取得該子鏈的實際 qubit 順序。
     qec = load_npz(qec_file)
+    if archive_state(qec) != logical_state:
+        raise ValueError(
+            f"{qec_file} 的 logical_state={archive_state(qec)}，"
+            f"但指定的是 {logical_state}"
+        )
     terminal = load_npz(terminal_file)
     mid = load_npz(mid_file)
 
@@ -653,7 +675,9 @@ def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0):
         p2_left=circuit_noise["p2_left"],
         p2_right=circuit_noise["p2_right"],
         idle_pauli_data=circuit_noise["idle_pauli_data"],
+        logical_state=logical_state,
     )
+    print("Logical state:", logical_state)
 
     if stim_circuit.num_measurements != expected_measurements:
         raise ValueError(
@@ -684,6 +708,7 @@ def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0):
         "p_s_data": p_s_data,
         "p_h_data": p_h_data,
         "subchain_index": np.asarray(subchain_index),
+        "logical_state": np.asarray(logical_state),
         "noise_model": np.asarray("calibrated_cz_idle_v1"),
         "noise_snapshot": np.asarray(
             "d7_qec_dcbsos247qes73bna790_properties.json"
@@ -825,8 +850,6 @@ def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0):
         output["noise_snapshot"] = np.asarray(
             "d7_qec_dcbsos247qes73bna790_properties.json"
         )
-        output["tau_scale"] = np.asarray(1.0)
-        output["cz_scale"] = np.asarray(1.0)
         output["tau_seconds"] = np.asarray(circuit_noise["tau_seconds"])
         output["p2_left"] = circuit_noise["p2_left"]
         output["p2_right"] = circuit_noise["p2_right"]
@@ -837,7 +860,7 @@ def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0):
 
     output_file = (
         DATA_DIR
-        / f"rep{distance}_sub{subchain_index}_"
+        / f"rep{distance}{state_tag(logical_state)}_sub{subchain_index}_"
         f"calczidle_v1_leak{LEAKAGE_MODE}_"
         f"tau{tau_scale:g}_cz{cz_scale:g}_"
         f"{'_'.join(MODEL_NAMES)}.npz"
@@ -847,32 +870,38 @@ def main(distance, subchain_index, tau_scale=1.0, cz_scale=1.0):
     print("\nSaved:", output_file)
 
 if __name__ == "__main__":
-    distance, subchain_index = 7, 0
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--distance", type=int, default=7)
+    parser.add_argument("--subchain", type=int, default=0)
+    parser.add_argument("--state", default=LOGICAL_STATE,
+                        choices=("Z0", "Z1", "X0", "X1"))
+    parser.add_argument("--tau-scales", type=float, nargs="*",
+                        default=[0.5, 1.0, 2.0])
+    parser.add_argument("--cz-scales", type=float, nargs="*",
+                        default=[0.5, 1.0, 2.0])
+    args = parser.parse_args()
 
-    # 先確認這一組 d=7 輸入存在。
-    paths = paths_for_subchain(distance, subchain_index)
+    paths = paths_for_subchain(args.distance, args.subchain, args.state)
     missing = [str(path) for path in paths if not path.exists()]
     if missing:
-        raise FileNotFoundError(
-            "缺少 d=7 輸入檔：\n" + "\n".join(missing)
-        )
+        raise FileNotFoundError("缺少輸入檔：\n" + "\n".join(missing))
 
-    scales = (0.5, 1.0, 2.0)
-
+    n_runs = len(args.tau_scales) * len(args.cz_scales)
     print(
-        f"Starting {len(scales) ** 2} offline prior-sensitivity runs "
-        f"for d={distance}, subchain={subchain_index}."
+        f"Starting {n_runs} offline prior-sensitivity runs for "
+        f"d={args.distance}, subchain={args.subchain}, state={args.state}."
     )
-
-    for tau_scale in scales:
-        for cz_scale in scales:
+    for tau_scale in args.tau_scales:
+        for cz_scale in args.cz_scales:
             print(
-                f"\n\n######## d={distance}, subchain={subchain_index}, "
-                f"tau_scale={tau_scale}, cz_scale={cz_scale} ########"
+                f"\n\n######## d={args.distance}, subchain={args.subchain}, "
+                f"state={args.state}, tau_scale={tau_scale}, "
+                f"cz_scale={cz_scale} ########"
             )
             main(
-                distance,
-                subchain_index,
+                args.distance,
+                args.subchain,
                 tau_scale=tau_scale,
                 cz_scale=cz_scale,
+                logical_state=args.state,
             )

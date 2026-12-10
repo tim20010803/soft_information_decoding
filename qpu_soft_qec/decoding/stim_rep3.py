@@ -12,6 +12,7 @@ def make_stim_rep3_no_reset(
     p2_left=None,
     p2_right=None,
     idle_pauli_data=None,
+    logical_state: str = "Z0",
 ) -> stim.Circuit:
     """建立可指定奇數 distance 的 no-reset repetition-code Stim circuit。
 
@@ -26,7 +27,16 @@ def make_stim_rep3_no_reset(
 
     若 idle_pauli_data=None，沿用舊的每輪 X_ERROR(p_data_x)。
     新校準模型請用 p_data_x=0，避免重複計入。
+
+    logical_state 與 circuits.repetition_memory 相同（"Z0"、"Z1"、"X0"、"X1"）。
+    X basis：ancilla 前後 H、CX ancilla -> data、最後 data 先 H 再量；
+    此時 idle 的 Z（pZ）才是會被偵測到的錯誤。SoftMatcher 以無雜訊參考樣本
+    計算 detector/observable，所以邏輯 1 會自動正確處理。
     """
+    if logical_state not in ("Z0", "Z1", "X0", "X1"):
+        raise ValueError("logical_state 必須是 Z0、Z1、X0 或 X1")
+    xbasis = logical_state[0] == "X"
+    logical = int(logical_state[1])
     if distance < 3 or distance % 2 == 0:
         raise ValueError("distance 必須是大於等於 3 的奇數")
     if rounds < 1:
@@ -89,22 +99,34 @@ def make_stim_rep3_no_reset(
 
     circuit = stim.Circuit()
     circuit.append("R", list(range(2 * distance - 1)))
+    if xbasis:
+        circuit.append("H", data_qubits)
+        if logical:
+            circuit.append("Z", data_qubits)
+    elif logical:
+        circuit.append("X", data_qubits)
 
     def rec_target(measurement_index: int, measurements_so_far: int):
         return stim.target_rec(measurement_index - measurements_so_far)
 
+    def cx(data, ancilla):
+        circuit.append("CX", [ancilla, data] if xbasis else [data, ancilla])
+
     for round_index in range(rounds):
-        # 第一層：D_j -> A_j；每條實體 CZ 邊使用自己的近似 prior。
+        if xbasis:
+            circuit.append("H", ancilla_qubits)
+
+        # 第一層：D_j -- A_j；每條實體 CZ 邊使用自己的近似 prior。
         for j, ancilla in enumerate(ancilla_qubits):
             data = data_qubits[j]
-            circuit.append("CX", [data, ancilla])
+            cx(data, ancilla)
             if p2_left[j] > 0:
                 circuit.append("DEPOLARIZE2", [data, ancilla], p2_left[j])
 
-        # 第二層：D_(j+1) -> A_j。
+        # 第二層：D_(j+1) -- A_j。
         for j, ancilla in enumerate(ancilla_qubits):
             data = data_qubits[j + 1]
-            circuit.append("CX", [data, ancilla])
+            cx(data, ancilla)
             if p2_right[j] > 0:
                 circuit.append("DEPOLARIZE2", [data, ancilla], p2_right[j])
 
@@ -123,6 +145,9 @@ def make_stim_rep3_no_reset(
                         [qubit],
                         [p_x, p_y, p_z],
                     )
+
+        if xbasis:
+            circuit.append("H", ancilla_qubits)
 
         # 簡化 hard state-flip prior，放在 ancilla 量測前。
         for qubit, probability in zip(ancilla_qubits, p_h_ancilla):
@@ -149,7 +174,10 @@ def make_stim_rep3_no_reset(
                 )
                 circuit.append("DETECTOR", [current_raw, old_raw])
 
-    # Terminal data hard-flip prior。
+    if xbasis:
+        circuit.append("H", data_qubits)
+
+    # Terminal data hard-flip prior（X basis 時放在 H 之後，代表讀出時的翻轉）。
     for qubit, probability in zip(data_qubits, p_h_data):
         if probability > 0:
             circuit.append("X_ERROR", [qubit], probability)

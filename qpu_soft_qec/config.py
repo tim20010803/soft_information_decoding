@@ -13,9 +13,22 @@ PHYSICAL_CHAIN = [
 ]
 
 # 執行不同 code distance 時，改這個值。
-DISTANCE = 5
+DISTANCE = 7
 ROUNDS = 50
 SHOTS = 8192
+
+# 邏輯態："Z0"=|0...0>、"Z1"=|1...1>（bit-flip code）；
+#         "X0"=|+...+>、"X1"=|-...->（phase-flip code，ancilla 量 XX）。
+# 只做 Z0 時 data 幾乎不會翻轉（|0> 不受 T1 影響），邏輯錯誤太少，比不出 hard/soft。
+LOGICAL_STATE = "Z1"
+LOGICAL_STATES = ("Z0", "Z1", "X0", "X1")
+
+
+def state_tag(state: str) -> str:
+    """檔名用的邏輯態標籤；Z0 為空字串，沿用舊檔名。"""
+    if state not in LOGICAL_STATES:
+        raise ValueError(f"LOGICAL_STATE 必須是 {LOGICAL_STATES}，收到 {state!r}")
+    return "" if state == "Z0" else f"_{state}"
 
 # Stim decoder 的簡化 prior；不是 QPU gate error 的直接量測值。
 STIM_P2_DEPOLARIZE = 0.002
@@ -74,10 +87,10 @@ DATA_PHYSICAL_QUBITS = data_physical_qubits_for_distance(DISTANCE)
 ANCILLA_PHYSICAL_QUBITS = ancilla_physical_qubits_for_distance(DISTANCE)
 
 QEC_JOB_ID_FILE = str(
-    DATA_DIR / f"rep{DISTANCE}_no_reset_{ROUNDS}round_job_id.txt"
+    DATA_DIR / f"rep{DISTANCE}_no_reset_{ROUNDS}round{state_tag(LOGICAL_STATE)}_job_id.txt"
 )
 QEC_RESULT_FILE = str(
-    DATA_DIR / f"rep{DISTANCE}_no_reset_{ROUNDS}round_iq.npz"
+    DATA_DIR / f"rep{DISTANCE}_no_reset_{ROUNDS}round{state_tag(LOGICAL_STATE)}_iq.npz"
 )
 
 # 相容仍 import 舊名稱的程式；確認全專案無使用後再移除。

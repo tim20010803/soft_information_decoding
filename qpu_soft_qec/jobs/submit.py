@@ -13,6 +13,7 @@ from qpu_soft_qec.circuits.repetition_memory import make_repetition_memory
 from qpu_soft_qec.config import (
     BACKEND_NAME,
     DISTANCE,
+    LOGICAL_STATE,
     MEAS_TYPE,
     PHYSICAL_QUBITS,
     QEC_JOB_ID_FILE,
@@ -25,6 +26,7 @@ def main():
     circuit = make_repetition_memory(
         rounds=ROUNDS,
         distance=DISTANCE,
+        logical_state=LOGICAL_STATE,
     )
     ops = circuit.count_ops()
 
@@ -72,6 +74,7 @@ def main():
 
     print("Backend:", BACKEND_NAME)
     print("Distance:", DISTANCE)
+    print("Logical state:", LOGICAL_STATE)
     print("Rounds:", ROUNDS)
     print("Shots:", SHOTS)
     print("Physical chain:", PHYSICAL_QUBITS)
