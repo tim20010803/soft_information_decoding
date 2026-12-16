@@ -173,11 +173,32 @@ def calibrate_matcher(matcher, measurements, p_soft, rounds, min_ratio=0.2):
     }
 
 
-def decode_crossfit(matcher, measurements, p_soft, rounds):
+def leak_mask(matcher, measurements, rounds, window=8, hits=5, pad=4):
+    """由 syndrome 找 leakage 類事件：某 ancilla 在 window 輪內觸發 >= hits 次。
+
+    回傳和 p_soft 同形狀的 bool mask，標出事件期間 (前後再加 pad 輪) 該 ancilla 的量測。
+    """
+    det, _ = matcher.m2d.convert(measurements=np.asarray(measurements, bool), separate_observables=True)
+    n = det.shape[1] // (rounds + 1)
+    x = det.reshape(len(det), rounds + 1, n)[:, :rounds].astype(int)
+    cs = np.cumsum(np.pad(x, ((0, 0), (1, 0), (0, 0))), 1)
+    dense = (cs[:, window:] - cs[:, :-window]) >= hits          # [shots, rounds-window+1, n]
+    flag = np.zeros_like(x, bool)
+    for s in range(dense.shape[1]):
+        lo, hi = max(0, s - pad), min(rounds, s + window + pad)
+        flag[:, lo:hi] |= dense[:, s:s + 1]
+    mask = np.zeros((len(det), rounds * n + n + 1), bool)
+    mask[:, : rounds * n] = flag.reshape(len(det), -1)
+    return mask[:, : np.asarray(measurements).shape[1]]
+
+
+def decode_crossfit(matcher, measurements, p_soft, rounds, mix=0.0, erasure=False, static_erasure=False):
     """2-fold cross-fit：一半 shots 校準、解另一半。回傳 (static_fail, soft_fail, rates)。
 
     static 與 soft 共用同一組 base prior；唯一差別是 p_s 用平均值或 per-shot 值，
     所以兩者的差就是 soft information 本身的貢獻。
+    erasure=True 時 soft 另外使用 leak_mask (只看 syndrome，不看 IQ)；
+    static_erasure=True 讓 static 也用同一個 mask，這樣兩者的差仍然只來自 IQ 的 soft information。
     """
     measurements = np.asarray(measurements, bool)
     p_soft = np.asarray(p_soft, float)
@@ -191,7 +212,16 @@ def decode_crossfit(matcher, measurements, p_soft, rounds):
         rates.append(calibrate_matcher(matcher, measurements[~test], p_soft[~test], rounds))
         smap = rates[-1].pop("soft_map")
         mean_ps = apply_soft_map(p_soft[~test], smap, rounds).mean(0)
-        static[test] = np.ravel(matcher.decode_static(measurements[test], mean_ps))
-        soft[test] = np.ravel(matcher.decode_soft(measurements[test], apply_soft_map(p_soft[test], smap, rounds)))
+        if static_erasure:                        # static 也用 leakage 旗標 (平均 p_s，旗標處 0.5)
+            ps_static = np.where(leak_mask(matcher, measurements[test], rounds), 0.5, mean_ps)
+            static[test] = np.ravel(matcher.decode_soft(measurements[test], ps_static))
+        else:
+            static[test] = np.ravel(matcher.decode_static(measurements[test], mean_ps))
+        ps_test = apply_soft_map(p_soft[test], smap, rounds)
+        if mix:                                   # 和平均值混合，避免單一 shot 的權重太極端
+            ps_test = (1 - mix) * ps_test + mix * mean_ps
+        if erasure:                               # leakage 類事件期間，該 ancilla 的讀值當成不可信
+            ps_test = np.where(leak_mask(matcher, measurements[test], rounds), 0.5, ps_test)
+        soft[test] = np.ravel(matcher.decode_soft(measurements[test], ps_test))
     matcher.p_base = base
     return static, soft, {k: np.mean([r[k] for r in rates], axis=0) for k in rates[0]}

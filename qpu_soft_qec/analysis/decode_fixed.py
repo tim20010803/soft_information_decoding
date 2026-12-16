@@ -8,6 +8,7 @@
 """
 
 import argparse
+import json
 import math
 from pathlib import Path
 
@@ -39,7 +40,10 @@ def mcnemar(b, c):
 
 
 def classify(qec, cal, leakage, report=True):
-    """回傳 (新 z, 新 p_s, 舊 z, 舊 p_s)，欄位順序為 rounds * ancilla + data。"""
+    """回傳 (新 z, 新 p_s, 舊 z, 舊 p_s, rounds, d, health)，欄位順序為 rounds * ancilla + data。
+
+    health: {physical qubit: {"kind", "p_h_late"}}，給 find_bad_qubits 用。
+    """
     rounds = int(qec["rounds"])
     chain = [int(q) for q in np.ravel(qec["physical_qubits"])]
     d = (len(chain) + 1) // 2
@@ -47,6 +51,7 @@ def classify(qec, cal, leakage, report=True):
     shots, m = len(syn), rounds * (d - 1) + d
     z, p = np.zeros((shots, m), bool), np.zeros((shots, m))
     z_old, p_old = z.copy(), p.copy()
+    health = {}
     if report:
         print(f"\n{'qubit':>6} {'type':>8} {'IQ drift(sigma)':>16} {'舊 model 的 z=0/p=0.5':>22} "
               f"{'p_h(11,00)':>11} {'p_h 含量完才翻':>14}")
@@ -66,18 +71,54 @@ def classify(qec, cal, leakage, report=True):
         z[:, cols], p[:, cols] = a.astype(bool), b
         a, b = old(x, leakage=False)
         z_old[:, cols], p_old[:, cols] = a.astype(bool), b
+        f0, s0, f1, s1 = bits
+        ph = 0.5 * (np.mean(f0 & s0) + np.mean((1 - f1) & (1 - s1)))
+        soft = 0.5 * (np.mean(f0 & (1 - s0)) + np.mean((1 - f1) & s1))
+        late = 0.5 * (np.mean((1 - f0) & s0) + np.mean(f1 & (1 - s1)))
+        health[q] = {"kind": kind, "p_h_late": float(ph + max(0, late - soft))}
         if report:
-            f0, s0, f1, s1 = bits
-            ph = 0.5 * (np.mean(f0 & s0) + np.mean((1 - f1) & (1 - s1)))
-            soft = 0.5 * (np.mean(f0 & (1 - s0)) + np.mean((1 - f1) & s1))
-            late = 0.5 * (np.mean((1 - f0) & s0) + np.mean(f1 & (1 - s1)))
             flag = "  <-- 漂移" if drift > 0.3 else ""
             print(f"{q:>6} {kind:>8} {drift:>16.2f} {new.unsupported(x).mean():>21.3%} "
                   f"{ph:>11.3%} {ph + max(0, late - soft):>13.3%}{flag}")
     if int(qec.get("logical_state", 0)):                              # |1>_L：data 全翻，syndrome 不變
         z[:, -d:] ^= True
         z_old[:, -d:] ^= True
-    return z, p, z_old, p_old, rounds, d
+    return z, p, z_old, p_old, rounds, d, health
+
+
+def leak_events(z, rounds, d):
+    """每顆 ancilla 每個 shot 出現 leakage 類事件的機率。
+
+    事件 = 同一顆 ancilla 的 detector 連續觸發 >= 4 輪，或 8 輪內觸發 >= 6 次。
+    independent 錯誤下這種事幾乎不會發生 (~1e-5)；leak 的 qubit 會一直讓鄰近 ancilla 觸發。
+    """
+    det, _ = matcher_for(d, rounds).m2d.convert(measurements=z, separate_observables=True)
+    x = det.reshape(len(z), rounds + 1, d - 1)[:, :rounds]
+    run, cur = np.zeros((len(z), d - 1), int), np.zeros((len(z), d - 1), int)
+    for t in range(rounds):
+        cur = np.where(x[:, t], cur + 1, 0)
+        run = np.maximum(run, cur)
+    cs = np.cumsum(np.pad(x, ((0, 0), (1, 0), (0, 0))), 1)
+    dense = ((cs[:, 8:] - cs[:, :-8]) >= 6).any(1)
+    return ((run >= 4) | dense).mean(0)
+
+
+def find_bad_qubits(health, events, chain, factor=2.0):
+    """和同類 qubit 的中位數比，超過 factor 倍就列為壞 qubit。回傳 {qubit: 原因}。"""
+    bad = {}
+    for kind in ("data", "ancilla"):
+        qs = [q for q in chain if health[q]["kind"] == kind]
+        med = np.median([health[q]["p_h_late"] for q in qs])
+        for q in qs:
+            v = health[q]["p_h_late"]
+            if v > factor * med:
+                bad.setdefault(q, []).append(f"p_h(含量完才翻) {v:.2%}，中位數 {med:.2%}")
+    anc = chain[1::2]
+    med = np.median(events)
+    for q, v in zip(anc, events):
+        if v > factor * med:
+            bad.setdefault(q, []).append(f"leakage 類事件 {v:.2%}/shot，中位數 {med:.2%}")
+    return bad
 
 
 def matcher_for(d, rounds, p2=0.002, p_x=0.001, p_h=0.003):
@@ -93,53 +134,75 @@ def main():
     ap.add_argument("--terminal", type=Path, default=DATA / "readout_calibration_d7_latest.npz")
     ap.add_argument("--mid", type=Path, default=DATA / "midcircuit_calibration_d7_latest.npz")
     ap.add_argument("--distances", nargs="+", type=int, default=[3, 5, 7])
-    ap.add_argument("--no-leakage", action="store_true", help="不把 >5 sigma 的離群點設成 p_s=0.5")
+    ap.add_argument("--leak-rule", choices=("density", "sigma", "off"), default="density",
+                    help="哪些讀值當成 leak、p_s 設 0.5。density = 論文 (KDE 密度 < 0.01)；sigma = 離兩團 >5 sigma")
     ap.add_argument("--no-old", action="store_true", help="略過舊 readout 的對照")
     args = ap.parse_args()
     cal = {"data": load(args.terminal), "ancilla": load(args.mid)}
 
-    # totals[d] = 每檔的 [shots, 4] = 各 shot 在所有子鏈上的失敗數 (old static, old soft, new static, new soft)
-    totals, tests = {}, {}
+    # stats[(state, d)] = [old static, old soft, new static, new soft, static-only, soft-only, samples]
+    stats, bad, last = {}, {}, None
     for path in args.qec:
         print(f"\n===== {path} =====")
-        z, p, z_old, p_old, rounds, d_full = classify(load(path), cal, not args.no_leakage)
+        qec = load(path)
+        state = int(qec.get("logical_state", 0))
+        z, p, z_old, p_old, rounds, d_full, health = classify(qec, cal, False if args.leak_rule == "off" else args.leak_rule)
+        chain = [int(q) for q in np.ravel(qec["physical_qubits"])]
+        events = leak_events(z, rounds, d_full)
+        for q, why in find_bad_qubits(health, events, chain).items():
+            bad.setdefault(q, [])
+            for w in why:                         # p_h 來自校準，與 logical state 無關
+                w = w if w.startswith("p_h") else f"|{state}>_L: {w}"
+                if w not in bad[q]:
+                    bad[q].append(w)
         for d in args.distances:
             if d > d_full:
                 continue
-            m, per_shot = matcher_for(d, rounds), np.zeros((len(z), 4), int)
+            m, row = matcher_for(d, rounds), stats.setdefault((state, d), np.zeros(7, int))
             for start in range(d_full - d + 1):
                 cols = subset_columns(start, d, d_full, rounds)
                 st, so, rates = decode_crossfit(m, z[:, cols], p[:, cols], rounds)
-                per_shot[:, 2] += st
-                per_shot[:, 3] += so
-                bc = tests.setdefault(d, [0, 0])
-                bc[0] += int((st & ~so).sum())
-                bc[1] += int((so & ~st).sum())
+                row += [0, 0, st.sum(), so.sum(), (st & ~so).sum(), (so & ~st).sum(), len(st)]
                 if not args.no_old:
-                    per_shot[:, 0] += np.ravel(m.decode_static(z_old[:, cols], p_old[:, cols].mean(0)))
-                    per_shot[:, 1] += np.ravel(m.decode_soft(z_old[:, cols], p_old[:, cols]))
-            totals.setdefault(d, []).append((per_shot, d_full - d + 1))
-            if d == min(args.distances):
-                last = rates
-        print("\nedge prior 檢查 (d={}, 最後一條子鏈的每顆 ancilla)".format(min(args.distances)))
-        print("  hard flip (p_ij)         ", np.round(last["hard_pij"], 5))
-        print("  soft flip (p_ij)         ", np.round(last["soft_pij"], 5))
-        print("  soft flip (KDE 平均 p_s) ", np.round(last["soft_kde_mean"], 5))
-        print("  KDE 說 p_s~0 的讀值，實際讀錯率", np.round(last["soft_floor"], 5),
-              " (>1e-4 就代表 KDE 太有自信，已用 p_ij 分箱校正)")
+                    row[0] += np.ravel(m.decode_static(z_old[:, cols], p_old[:, cols].mean(0))).sum()
+                    row[1] += np.ravel(m.decode_soft(z_old[:, cols], p_old[:, cols])).sum()
+                if d == min(args.distances):
+                    last = rates
+        if last is not None:
+            print("\nedge prior 檢查 (d={}, 最後一條子鏈的每顆 ancilla)".format(min(args.distances)))
+            print("  hard flip (p_ij)         ", np.round(last["hard_pij"], 5))
+            print("  soft flip (p_ij)         ", np.round(last["soft_pij"], 5))
+            print("  soft flip (KDE 平均 p_s) ", np.round(last["soft_kde_mean"], 5))
+            print("  KDE 說 p_s~0 的讀值，實際讀錯率", np.round(last["soft_floor"], 5),
+                  " (>1e-4 就代表 KDE 太有自信，已用 p_ij 分箱校正)")
 
-    print(f"\n{'d':>3} {'samples':>9} {'舊讀出 st':>9} {'舊 soft':>8} {'新 static':>9} {'新 soft':>8} "
-          f"{'static/soft':>12} {'p':>9}")
-    for d in sorted(totals):
-        n = sum(len(s) * k for s, k in totals[d])
-        e = np.concatenate([s for s, _ in totals[d]]).sum(0)
-        b, c = tests[d]
-        ratio = f"{e[2] / e[3]:.2f}" if e[3] else "-"
-        old = ("-", "-") if args.no_old else (e[0], e[1])
-        print(f"{d:>3} {n:>9} {old[0]:>9} {old[1]:>8} {e[2]:>9} {e[3]:>8} {ratio:>12} {mcnemar(b, c):>9.1e}"
-              + ("   <- 失敗太少，分不出高下" if b + c < 25 and mcnemar(b, c) > 0.05 else ""))
+    states = sorted({s for s, _ in stats})
+    groups = [(f"|{s}>_L", (s,)) for s in states] + ([("合併", tuple(states))] if len(states) > 1 else [])
+    for name, members in groups:
+        print(f"\n{name}")
+        print(f"{'d':>3} {'samples':>9} {'舊讀出 st':>9} {'舊 soft':>8} {'新 static':>9} {'新 soft':>8} "
+              f"{'static LER':>11} {'soft LER':>10} {'static/soft':>12} {'p':>9}")
+        for d in sorted({d for _, d in stats}):
+            e = sum(stats[(s, d)] for s in members if (s, d) in stats)
+            if np.ndim(e) == 0:
+                continue
+            n, b, c = e[6], e[4], e[5]
+            ratio = f"{e[2] / e[3]:.2f}" if e[3] else "-"
+            old = ("-", "-") if args.no_old else (e[0], e[1])
+            note = "   <- 失敗太少，分不出高下" if b + c < 25 and mcnemar(b, c) > 0.05 else ""
+            print(f"{d:>3} {n:>9} {old[0]:>9} {old[1]:>8} {e[2]:>9} {e[3]:>8} {e[2] / n:>11.4%} "
+                  f"{e[3] / n:>10.4%} {ratio:>12} {mcnemar(b, c):>9.1e}{note}")
     print("\n舊讀出 = softinfo.Readout + 預設 prior (沒有 p_ij 校準)，只作對照。")
     print("p = McNemar exact test (只看 static/soft 判定不同的 shots)。子鏈共用同一批 shots，p 會略為樂觀。")
+
+    if bad:
+        out = args.qec[0].with_name(args.qec[0].name.replace("_L0_iq", "").replace("_L1_iq", "")
+                                    .replace("_iq", "").replace(".npz", "") + "_bad_qubits.json")
+        out.write_text(json.dumps({str(q): why for q, why in sorted(bad.items())}, ensure_ascii=False, indent=1))
+        print("\n壞 qubit (和同類中位數比 > 2 倍)：")
+        for q, why in sorted(bad.items()):
+            print(f"  {q:>4}: " + "；".join(why))
+        print(f"已寫入 {out}\n下次選鏈：paper_experiment plan --exclude-file {out}")
 
 
 if __name__ == "__main__":

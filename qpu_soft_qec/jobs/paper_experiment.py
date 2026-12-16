@@ -26,6 +26,14 @@ CAL_REGS = ("first", "second")
 
 
 # ---------------------------------------------------------------- circuits
+PLAIN_MEASURE = False   # True：中途量測用一般 measure (沒有 measure_2 的 backend，例如 Eagle)
+
+
+def mid_measure(qc, qubit, clbit):
+    if PLAIN_MEASURE:
+        qc.measure(qubit, clbit)
+    else:
+        qc.append(MidCircuitMeasure(), [qubit], [clbit])
 def memory_circuit(distance, rounds, logical):
     """no-reset ZZ repetition memory；logical=1 時 data 全部準備為 |1>。"""
     n = 2 * distance - 1
@@ -44,7 +52,7 @@ def memory_circuit(distance, rounds, logical):
             qc.cx(data[j + 1], a)
         qc.barrier()
         for j, a in enumerate(anc):
-            qc.append(MidCircuitMeasure(), [a], [reg[j]])
+            mid_measure(qc, a, reg[j])
         qc.barrier()
     qc.measure(data, out)
     return qc
@@ -61,27 +69,42 @@ def calibration_circuit(n, one, midcircuit):
         qc.barrier()
         for q in range(n):
             if midcircuit:
-                qc.append(MidCircuitMeasure(), [q], [reg[q]])
+                mid_measure(qc, q, reg[q])
             else:
                 qc.measure(q, reg[q])
     return qc
 
 
 # ---------------------------------------------------------------- chain
+def two_qubit_gate(target):
+    """backend 原生的雙 qubit gate：Heron/Nighthawk 是 cz，Eagle 是 ecr。"""
+    return next(g for g in ("cz", "ecr", "cx") if g in target.operation_names)
+
+
 def _error(target, op, qargs):
     props = target[op].get(qargs) if op in target.operation_names else None
     return None if props is None else props.error
 
 
-def find_chain(backend, distance, max_cz=0.02, max_readout=0.05, tries=40, seed=0):
-    """在 coupling map 上找 2d-1 顆 qubit 的 simple path，CZ + readout error 總和最小。"""
+def find_chain(backend, distance, max_cz=0.02, max_readout=0.05, tries=40, seed=0, exclude=()):
+    """在 coupling map 上找 2d-1 顆 qubit 的 simple path，CZ + readout error 總和最小。
+
+    exclude 的 qubit 完全不用。readout 取 measure 和 measure_2 (若 backend 有回報) 中較差的。
+    """
     t, rng = backend.target, np.random.default_rng(seed)
     length = 2 * distance - 1
-    ro = {q: _error(t, "measure", (q,)) for q in range(backend.num_qubits)}
-    good = {q for q, e in ro.items() if e is not None and e < max_readout}
+    exclude = {int(q) for q in exclude}
+
+    def readout(q):
+        errs = [e for e in (_error(t, "measure", (q,)), _error(t, "measure_2", (q,))) if e is not None]
+        return max(errs) if errs else None
+
+    ro = {q: readout(q) for q in range(backend.num_qubits)}
+    good = {q for q, e in ro.items() if e is not None and e < max_readout and q not in exclude}
     cost, nb = {}, {q: [] for q in good}
     for a, b in backend.coupling_map.get_edges():
-        errs = [e for e in (_error(t, "cz", (a, b)), _error(t, "cz", (b, a))) if e is not None]
+        g = two_qubit_gate(t)
+        errs = [e for e in (_error(t, g, (a, b)), _error(t, g, (b, a))) if e is not None]
         if a in good and b in good and errs and min(errs) < max_cz:
             cost[a, b] = cost[b, a] = min(errs)
             if b not in nb[a]:
@@ -109,7 +132,7 @@ def find_chain(backend, distance, max_cz=0.02, max_readout=0.05, tries=40, seed=
             if best is None or total(w) < total(best):
                 best = w[:]
     if best is None:
-        raise RuntimeError(f"找不到 {length} 顆的鏈 (最長 {longest})；降低 --distance 或放寬門檻")
+        raise RuntimeError(f"找不到 {length} 顆的鏈 (最長 {longest})；降低 --distance、放寬門檻或少排除幾顆")
     return [int(q) for q in best]
 
 
@@ -127,9 +150,9 @@ def compile_all(backend, chain, rounds):
         ops = isa.count_ops()
         if ops.get("swap", 0) or ops.get("measure_2", 0) != qc.count_ops().get("measure_2", 0):
             raise RuntimeError(f"{qc.name} 編譯後多了 swap 或 measure_2 數量改變：{dict(ops)}")
-        cx = qc.count_ops().get("cx", 0)
-        if ops.get("cz", 0) != cx:
-            raise RuntimeError(f"{qc.name}: cz={ops.get('cz', 0)}，預期 {cx} (鏈上有不相鄰的 qubit)")
+        cx, g = qc.count_ops().get("cx", 0), two_qubit_gate(backend.target)
+        if ops.get(g, 0) != cx:
+            raise RuntimeError(f"{qc.name}: {g}={ops.get(g, 0)}，預期 {cx} (鏈上有不相鄰的 qubit)")
         out.append(isa)
     return out
 
@@ -138,13 +161,29 @@ def manifest_path(d, rounds):
     return DATA / f"paper_d{d}_T{rounds}_job.json"
 
 
+def load_exclude(args):
+    ex = set(args.exclude or [])
+    for f in args.exclude_file or []:
+        ex |= {int(q) for q in json.loads(Path(f).read_text())}
+    return ex
+
+
 def prepare(args, backend):
-    chain = args.chain or find_chain(backend, args.distance)
+    exclude = load_exclude(args)
+    if exclude:
+        print("排除    :", sorted(exclude))
+    if args.chain and exclude & set(args.chain):
+        raise ValueError(f"--chain 含有被排除的 qubit：{sorted(exclude & set(args.chain))}")
+    chain = args.chain or find_chain(backend, args.distance, max_cz=args.max_cz,
+                                     max_readout=args.max_readout, exclude=exclude)
     if len(chain) != 2 * args.distance - 1:
         raise ValueError(f"--chain 要 {2 * args.distance - 1} 顆，收到 {len(chain)}")
     circuits = compile_all(backend, chain, args.rounds)
     print("backend  :", backend.name)
     print("chain    :", chain)
+    t = backend.target
+    worst = sorted(chain, key=lambda q: -(_error(t, "measure", (q,)) or 0))[:3]
+    print("readout 最差的 3 顆:", ", ".join(f"{q} ({_error(t, 'measure', (q,)) or 0:.2%})" for q in worst))
     copies = -(-args.cal_shots // args.shots)
     print("QEC shots:", args.shots, "x 2 states；校準:", copies, "copies x", args.shots,
           "=", copies * args.shots, "shots x 4 circuits")
@@ -157,8 +196,8 @@ def prepare(args, backend):
 
 def submit(args, backend):
     from qiskit_ibm_runtime import SamplerV2
-    if "measure_2" not in backend.target.operation_names:
-        raise RuntimeError(f"{backend.name} 不支援 measure_2")
+    if not PLAIN_MEASURE and "measure_2" not in backend.target.operation_names:
+        raise RuntimeError(f"{backend.name} 不支援 measure_2；請加 --plain-measure")
     path = manifest_path(args.distance, args.rounds)
     if path.exists() and not args.force:
         raise RuntimeError(f"{path} 已存在；要重新提交請加 --force")
@@ -213,8 +252,16 @@ def main():
     ap.add_argument("--shots", type=int, default=1500, help="每個 logical state")
     ap.add_argument("--cal-shots", type=int, default=8192)
     ap.add_argument("--chain", type=int, nargs="+", help="自訂 physical qubits (data/ancilla 交錯)")
+    ap.add_argument("--exclude", type=int, nargs="+", help="選鏈時不用的 physical qubits")
+    ap.add_argument("--exclude-file", nargs="+", help="decode_fixed 輸出的 *_bad_qubits.json (可多個)")
+    ap.add_argument("--max-readout", type=float, default=0.05, help="readout error 上限")
+    ap.add_argument("--max-cz", type=float, default=0.02, help="CZ error 上限")
+    ap.add_argument("--backend", default=BACKEND_NAME, help="預設為 config.py 的 BACKEND_NAME")
+    ap.add_argument("--plain-measure", action="store_true", help="中途量測用 measure 而非 measure_2")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
+    global PLAIN_MEASURE
+    PLAIN_MEASURE = args.plain_measure
     if args.distance < 3 or args.distance % 2 == 0:
         ap.error("--distance 必須是 >= 3 的奇數")
 
@@ -222,7 +269,7 @@ def main():
     service = connect_to_ibm()
     if args.action == "fetch":
         return fetch(args, service)
-    backend = service.backend(BACKEND_NAME)
+    backend = service.backend(args.backend)
     (prepare if args.action == "plan" else submit)(args, backend)
 
 

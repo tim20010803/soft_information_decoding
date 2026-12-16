@@ -74,6 +74,13 @@ class RobustReadout:
         s = self.kde.scale(iq)
         return np.maximum(*(self.kde.lookup(f, s) for f in self.kde.f)) <= 0
 
+    def leaked(self, iq, rule="density"):
+        """rule="density"：論文 Sec. II F，兩個 KDE 密度都 < 0.01 (softinfo 預設)。
+        rule="sigma"：離兩團都超過 leak_sigma 個 sigma (較嚴格，幾乎不會觸發)。"""
+        if rule == "density":
+            return self.kde.leaked(np.asarray(iq) - self.shift)
+        return self.outlier_mask(iq)
+
     def __call__(self, iq, leakage=False):
         x = np.asarray(iq) - self.shift
         s, pts = self.kde.scale(x), _xy(x)
@@ -84,6 +91,7 @@ class RobustReadout:
         far = tot < 1e-30                         # 數值下溢，直接比 Mahalanobis
         z = np.where(far, m2[1] < m2[0], f[1] > f[0]).astype(np.uint8)
         p = np.where(far, 0.5, np.minimum(*f) / np.where(far, 1, tot))
-        if leakage:
-            p = np.where(self.outlier_mask(iq), 0.5, p)
+        if leakage:                               # leakage=True 或 "density" / "sigma"
+            rule = "density" if leakage is True else leakage
+            p = np.where(self.leaked(iq, rule), 0.5, p)
         return z, p
