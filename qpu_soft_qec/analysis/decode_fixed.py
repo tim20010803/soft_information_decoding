@@ -75,7 +75,8 @@ def classify(qec, cal, leakage, report=True):
         ph = 0.5 * (np.mean(f0 & s0) + np.mean((1 - f1) & (1 - s1)))
         soft = 0.5 * (np.mean(f0 & (1 - s0)) + np.mean((1 - f1) & s1))
         late = 0.5 * (np.mean((1 - f0) & s0) + np.mean(f1 & (1 - s1)))
-        health[q] = {"kind": kind, "p_h_late": float(ph + max(0, late - soft))}
+        health[q] = {"kind": kind, "p_h_late": float(ph + max(0, late - soft)),
+                     "assign": float(0.5 * (np.mean(f0) + np.mean(1 - f1)))}
         if report:
             flag = "  <-- 漂移" if drift > 0.3 else ""
             print(f"{q:>6} {kind:>8} {drift:>16.2f} {new.unsupported(x).mean():>21.3%} "
@@ -137,11 +138,13 @@ def main():
     ap.add_argument("--leak-rule", choices=("density", "sigma", "off"), default="density",
                     help="哪些讀值當成 leak、p_s 設 0.5。density = 論文 (KDE 密度 < 0.01)；sigma = 離兩團 >5 sigma")
     ap.add_argument("--no-old", action="store_true", help="略過舊 readout 的對照")
+    ap.add_argument("--save", type=Path, help="把結果和每輪錯誤預算存成 JSON，給 plot.compare_backends 用")
     args = ap.parse_args()
     cal = {"data": load(args.terminal), "ancilla": load(args.mid)}
 
     # stats[(state, d)] = [old static, old soft, new static, new soft, static-only, soft-only, samples]
     stats, bad, last = {}, {}, None
+    budget, assign, backend = {}, {}, None
     for path in args.qec:
         print(f"\n===== {path} =====")
         qec = load(path)
@@ -149,6 +152,11 @@ def main():
         z, p, z_old, p_old, rounds, d_full, health = classify(qec, cal, False if args.leak_rule == "off" else args.leak_rule)
         chain = [int(q) for q in np.ravel(qec["physical_qubits"])]
         events = leak_events(z, rounds, d_full)
+        from qpu_soft_qec.jobs.screen_chain import medians, screen_stats
+        budget[state] = medians(screen_stats(z, d_full, rounds))
+        for q, h in health.items():
+            assign.setdefault(h["kind"], {})[q] = h["assign"]
+        backend = str(qec.get("backend", backend or "unknown"))
         for q, why in find_bad_qubits(health, events, chain).items():
             bad.setdefault(q, [])
             for w in why:                         # p_h 來自校準，與 logical state 無關
@@ -194,6 +202,18 @@ def main():
                   f"{e[3] / n:>10.4%} {ratio:>12} {mcnemar(b, c):>9.1e}{note}")
     print("\n舊讀出 = softinfo.Readout + 預設 prior (沒有 p_ij 校準)，只作對照。")
     print("p = McNemar exact test (只看 static/soft 判定不同的 shots)。子鏈共用同一批 shots，p 會略為樂觀。")
+
+    if args.save:
+        args.save.write_text(json.dumps({
+            "backend": backend, "qec": [str(p) for p in args.qec], "leak_rule": args.leak_rule,
+            "readout_assign_median": {k: float(np.median(list(v.values()))) for k, v in assign.items()},
+            "budget_per_round": {f"L{s}": v for s, v in budget.items()},
+            "results": {f"L{s}": {str(d): dict(zip(("static", "soft", "static_only", "soft_only", "samples"),
+                                                  map(int, stats[(s, d)][2:])))
+                                  for (s2, d) in sorted(stats) if s2 == s}
+                        for s in states},
+        }, indent=1))
+        print(f"\n結果已存到 {args.save}")
 
     if bad:
         out = args.qec[0].with_name(args.qec[0].name.replace("_L0_iq", "").replace("_L1_iq", "")
