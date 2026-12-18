@@ -206,6 +206,7 @@ def main():
     if args.save:
         args.save.write_text(json.dumps({
             "backend": backend, "qec": [str(p) for p in args.qec], "leak_rule": args.leak_rule,
+            "rounds": int(rounds),
             "readout_assign_median": {k: float(np.median(list(v.values()))) for k, v in assign.items()},
             "budget_per_round": {f"L{s}": v for s, v in budget.items()},
             "results": {f"L{s}": {str(d): dict(zip(("static", "soft", "static_only", "soft_only", "samples"),
